@@ -21,6 +21,7 @@ an unavailable format never silently produces a different format.
 - Choose an output folder. The selected folder and sample rate/depth are saved
   along with format, quality, and gain in
   `~/.config/GnuChanSoundRecord/config.conf` (or `$XDG_CONFIG_HOME`).
+  The matching source defaults are in `src/config/config.conf`.
 - Keyboard shortcuts: `Ctrl+R` record, `Space` pause/resume (or play when idle),
   `Ctrl+S` stop, `Ctrl+P` play/stop, `Ctrl+O` choose folder, `F2` rename,
   `Delete` delete, and `Escape` stop an active recording.
@@ -74,13 +75,21 @@ sudo make install
 
 `make check` runs the built-in format/WAV-header self-test, reports runtime
 dependency availability, and stages the install layout under `build/` without
-installing to the system. The noninteractive installer is
-`sudo ./install.sh install`; it installs the executable and desktop entry.
-For package staging, set `DESTDIR` (no root needed), e.g.
-`DESTDIR=debian/tmp PREFIX=/usr ./install.sh install`. The executable is
-available as `/usr/local/bin/GnuChanSoundRecord`. Override `PREFIX` and/or
-`DESTDIR` for packaging. Use `sudo ./install.sh uninstall` (or
-`sudo make uninstall`) to remove the command and desktop entry.
+installing to the system. `src/makefile.py` is the build/install entry point:
+use `python3 src/makefile.py install` (or `make install`) to install the
+executable and desktop entry; it requests sudo automatically only when needed.
+The `run` action starts the app as the current desktop user and does not use
+sudo, so it can access the session's audio server. For package staging, set
+`DESTDIR` (no root needed), e.g.
+`DESTDIR=debian/tmp PREFIX=/usr python3 src/makefile.py install`.
+The executable is available as `/usr/local/bin/GnuChanSoundRecord`. Override
+`PREFIX` and/or `DESTDIR` for packaging. Use
+`python3 src/makefile.py uninstall` (or `make uninstall`) to remove the command
+and desktop entry; it also requests sudo when needed. The script provides
+`build`, `run`, and `check` actions. Running `python3 src/makefile.py` without
+an action builds and installs the program, requesting sudo automatically when
+needed. Use `python3 src/makefile.py run` to launch it as the current desktop
+user without installing.
 
 ## Capture and quality details
 

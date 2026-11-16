@@ -30,13 +30,13 @@ check: build
 	./$(OUTPUT) --version
 	./$(OUTPUT) --self-test
 	./$(OUTPUT) --check-dependencies
-	OUTPUT="$(OUTPUT)" sh tests/install.sh
+	python3 tests/install.py
 
 install: build
-	PREFIX="$(PREFIX)" DESTDIR="$(DESTDIR)" sh ./install.sh install
+	PREFIX="$(PREFIX)" DESTDIR="$(DESTDIR)" python3 src/makefile.py install
 
 uninstall:
-	PREFIX="$(PREFIX)" DESTDIR="$(DESTDIR)" sh ./install.sh uninstall
+	PREFIX="$(PREFIX)" DESTDIR="$(DESTDIR)" python3 src/makefile.py uninstall
 
 clean:
 	rm -rf build

@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=GnuChanSoundRecord
+Name=GnuChan Sound Record
 Comment=Record, play, and organize microphone recordings
 Exec=GnuChanSoundRecord
 Icon=audio-input-microphone

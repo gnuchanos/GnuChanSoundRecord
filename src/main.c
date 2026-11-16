@@ -26,6 +26,7 @@ typedef struct {
     GtkWidget *quality_combo;
     GtkWidget *gain_scale;
     GtkWidget *meter;
+    GtkWidget *monitor_button;
     GtkWidget *duration_label;
     GtkWidget *status_label;
     GtkWidget *record_button;
@@ -44,6 +45,11 @@ typedef struct {
     GSubprocess *capture;
     GInputStream *capture_stream;
     GSubprocess *player;
+    GSubprocess *monitor_capture;
+    GSubprocess *monitor_player;
+    GInputStream *monitor_input;
+    GOutputStream *monitor_output;
+    GByteArray *monitor_buffer;
     FILE *capture_file;
     GArray *wave_points;
     char *working_path;
@@ -53,6 +59,8 @@ typedef struct {
     char *config_path;
     char *encoder_output;
     guint timer_id;
+    guint monitor_timer_id;
+    guint monitor_buffer_offset;
     guint64 frames_written;
     guint frames_to_wave;
     guint64 data_bytes;
@@ -62,6 +70,7 @@ typedef struct {
     guint pending_length;
     gboolean recording;
     gboolean paused;
+    gboolean monitoring;
     gboolean stop_requested;
     gboolean stream_eof;
     gboolean child_exited;
@@ -85,6 +94,7 @@ typedef struct {
 
 static App app;
 static gboolean refresh_sources(void);
+static void stop_monitoring(gboolean update_status);
 
 static gboolean program_exists(const char *name) {
     char *path = g_find_program_in_path(name);
@@ -224,6 +234,73 @@ static gboolean is_monitor_source(const char *name) {
     return name && g_str_has_suffix(name, ".monitor");
 }
 
+static char *source_display_name(const char *name, const char *description) {
+    if (description && *description && !g_str_equal(description, name)) {
+        return g_strdup(description);
+    }
+    const char *start = name;
+    if (g_str_has_prefix(start, "alsa_input.")) start += strlen("alsa_input.");
+    else if (g_str_has_prefix(start, "bluez_input.")) start += strlen("bluez_input.");
+    char *label = g_strdup(start);
+    for (char *cursor = label; *cursor; ++cursor) {
+        if (*cursor == '_' || *cursor == '.') *cursor = ' ';
+    }
+    return label;
+}
+
+static void constrain_combo_text(GtkWidget *combo, gint width_chars) {
+    GList *renderers = gtk_cell_layout_get_cells(GTK_CELL_LAYOUT(combo));
+    for (GList *item = renderers; item; item = item->next) {
+        if (GTK_IS_CELL_RENDERER_TEXT(item->data)) {
+            g_object_set(item->data,
+                         "ellipsize", PANGO_ELLIPSIZE_MIDDLE,
+                         "width-chars", width_chars,
+                         "max-width-chars", width_chars + 8,
+                         NULL);
+        }
+    }
+    g_list_free(renderers);
+}
+
+static void append_audio_source(const char *name, const char *description,
+                                guint *count) {
+    if (!name || !*name || is_monitor_source(name)) return;
+    char *label = source_display_name(name, description);
+    GtkTreeIter iter;
+    gtk_list_store_append(app.sources, &iter);
+    gtk_list_store_set(app.sources, &iter, 0, name, 1, label, -1);
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(app.source_combo), name, label);
+    g_free(label);
+    ++*count;
+}
+
+static void set_source_tooltip(GtkComboBox *combo, gpointer data) {
+    (void)data;
+    const char *id = gtk_combo_box_get_active_id(combo);
+    if (!id) {
+        gtk_widget_set_tooltip_text(GTK_WIDGET(combo), NULL);
+        return;
+    }
+    GtkTreeModel *model = GTK_TREE_MODEL(app.sources);
+    GtkTreeIter iter;
+    if (!gtk_tree_model_get_iter_first(model, &iter)) return;
+    do {
+        char *name = NULL;
+        char *description = NULL;
+        gtk_tree_model_get(model, &iter, 0, &name, 1, &description, -1);
+        if (g_strcmp0(name, id) == 0) {
+            char *tooltip = g_strdup_printf("%s\n%s", description, name);
+            gtk_widget_set_tooltip_text(GTK_WIDGET(combo), tooltip);
+            g_free(tooltip);
+            g_free(name);
+            g_free(description);
+            return;
+        }
+        g_free(name);
+        g_free(description);
+    } while (gtk_tree_model_iter_next(model, &iter));
+}
+
 static gboolean refresh_sources(void) {
     gtk_list_store_clear(app.sources);
     gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(app.source_combo));
@@ -231,7 +308,7 @@ static gboolean refresh_sources(void) {
         set_status("Microphone selection unavailable: install pactl (pulseaudio-utils).");
         return FALSE;
     }
-    char *argv[] = {"pactl", "list", "short", "sources", NULL};
+    char *argv[] = {"pactl", "list", "sources", NULL};
     char *out = NULL, *err = NULL;
     gint status = 0;
     GError *error = NULL;
@@ -247,28 +324,28 @@ static gboolean refresh_sources(void) {
     }
     char **lines = g_strsplit(out ? out : "", "\n", -1);
     guint count = 0;
+    char *source_name = NULL;
+    char *source_description = NULL;
     for (guint i = 0; lines[i]; ++i) {
-        char **parts = g_strsplit_set(lines[i], " \t", -1);
-        GPtrArray *columns = g_ptr_array_new();
-        for (guint j = 0; parts[j]; ++j)
-            if (*parts[j]) g_ptr_array_add(columns, parts[j]);
-        if (columns->len >= 2) {
-            const char *name = g_ptr_array_index(columns, 1);
-            if (!is_monitor_source(name)) {
-                GtkTreeIter iter;
-                gtk_list_store_append(app.sources, &iter);
-                gtk_list_store_set(app.sources, &iter, 0, name, 1, name, -1);
-                gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(app.source_combo),
-                                          name, name);
-                ++count;
-            }
+        if (g_str_has_prefix(lines[i], "Source #")) {
+            append_audio_source(source_name, source_description, &count);
+            g_clear_pointer(&source_name, g_free);
+            g_clear_pointer(&source_description, g_free);
+        } else if (g_str_has_prefix(lines[i], "\tName: ")) {
+            g_free(source_name);
+            source_name = g_strdup(lines[i] + strlen("\tName: "));
+        } else if (g_str_has_prefix(lines[i], "\tDescription: ")) {
+            g_free(source_description);
+            source_description = g_strdup(lines[i] + strlen("\tDescription: "));
         }
-        g_ptr_array_free(columns, TRUE);
-        g_strfreev(parts);
     }
+    append_audio_source(source_name, source_description, &count);
+    g_free(source_name);
+    g_free(source_description);
     g_strfreev(lines);
     if (count) {
         gtk_combo_box_set_active(GTK_COMBO_BOX(app.source_combo), 0);
+        set_source_tooltip(GTK_COMBO_BOX(app.source_combo), NULL);
         set_status("Ready. Choose a microphone and recording settings.");
     } else {
         set_status("No microphone sources found. Connect a microphone and refresh.");
@@ -585,6 +662,10 @@ static gboolean poll_capture(gpointer data) {
         g_free(text);
         gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app.meter),
                                       MIN(app.meter_level, 1.0));
+        char *meter_text = g_strdup_printf("Input level  %d%%",
+            (gint)round(MIN(app.meter_level, 1.0) * 100.0));
+        gtk_progress_bar_set_text(GTK_PROGRESS_BAR(app.meter), meter_text);
+        g_free(meter_text);
         gtk_widget_queue_draw(app.waveform);
     }
     if ((app.stop_requested && app.stream_eof && app.child_exited) ||
@@ -594,6 +675,182 @@ static gboolean poll_capture(gpointer data) {
     }
     return got_data || app.recording || app.stop_requested
         ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
+}
+
+static void stop_monitoring(gboolean update_status) {
+    app.monitoring = FALSE;
+    if (app.monitor_timer_id) {
+        g_source_remove(app.monitor_timer_id);
+        app.monitor_timer_id = 0;
+    }
+    if (app.monitor_capture) g_subprocess_force_exit(app.monitor_capture);
+    if (app.monitor_player) g_subprocess_force_exit(app.monitor_player);
+    g_clear_object(&app.monitor_input);
+    g_clear_object(&app.monitor_output);
+    g_clear_object(&app.monitor_capture);
+    g_clear_object(&app.monitor_player);
+    if (app.monitor_buffer) g_byte_array_set_size(app.monitor_buffer, 0);
+    app.monitor_buffer_offset = 0;
+    if (update_status && app.monitor_button &&
+        gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(app.monitor_button))) {
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(app.monitor_button), FALSE);
+    }
+    if (update_status && app.source_combo) {
+        gtk_widget_set_sensitive(app.source_combo, !app.recording);
+        gtk_widget_set_sensitive(app.rate_combo,
+                                 !app.recording && !app.monitoring);
+    }
+    if (update_status) set_status("Microphone monitoring stopped.");
+}
+
+static gboolean poll_monitor(gpointer data) {
+    (void)data;
+    if (!app.monitoring || !app.monitor_input || !app.monitor_output) {
+        app.monitor_timer_id = 0;
+        return G_SOURCE_REMOVE;
+    }
+
+    GError *error = NULL;
+    if (app.monitor_buffer_offset < app.monitor_buffer->len) {
+        gsize written = 0;
+        gssize result = g_pollable_output_stream_write_nonblocking(
+            G_POLLABLE_OUTPUT_STREAM(app.monitor_output),
+            app.monitor_buffer->data + app.monitor_buffer_offset,
+            app.monitor_buffer->len - app.monitor_buffer_offset,
+            NULL, &error);
+        if (result > 0) {
+            written = (gsize)result;
+            app.monitor_buffer_offset += (guint)written;
+        } else if (result < 0 &&
+                   !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK)) {
+            char *message = g_strdup_printf("Microphone monitor playback failed: %s",
+                                             error->message);
+            set_status(message);
+            g_free(message);
+            g_clear_error(&error);
+            stop_monitoring(FALSE);
+            app.monitor_timer_id = 0;
+            return G_SOURCE_REMOVE;
+        }
+        g_clear_error(&error);
+        if (app.monitor_buffer_offset == app.monitor_buffer->len) {
+            g_byte_array_set_size(app.monitor_buffer, 0);
+            app.monitor_buffer_offset = 0;
+        }
+    }
+
+    if (app.monitor_buffer->len < 8192) {
+        guint8 input[4096];
+        gssize count = g_pollable_input_stream_read_nonblocking(
+            G_POLLABLE_INPUT_STREAM(app.monitor_input), input, sizeof input,
+            NULL, &error);
+        if (count > 0) {
+            gsize usable = (gsize)count & ~(gsize)1;
+            gdouble peak = 0.0;
+            for (gsize i = 0; i < usable; i += 2) {
+                gint16 sample = (gint16)((guint16)input[i] |
+                                         ((guint16)input[i + 1] << 8));
+                gint32 scaled = (gint32)round((gdouble)sample * app.gain);
+                scaled = CLAMP(scaled, G_MININT16, G_MAXINT16);
+                peak = MAX(peak, fabs((gdouble)scaled / 32768.0));
+                guint8 output[2] = {
+                    (guint8)(scaled & 0xff),
+                    (guint8)((guint32)scaled >> 8),
+                };
+                g_byte_array_append(app.monitor_buffer, output, sizeof output);
+            }
+            gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app.meter), peak);
+            char *meter_text = g_strdup_printf("Input level  %d%%",
+                                                (gint)round(peak * 100.0));
+            gtk_progress_bar_set_text(GTK_PROGRESS_BAR(app.meter), meter_text);
+            g_free(meter_text);
+        } else if (count == 0) {
+            set_status("Microphone monitor ended unexpectedly.");
+            stop_monitoring(FALSE);
+            app.monitor_timer_id = 0;
+            return G_SOURCE_REMOVE;
+        } else if (error &&
+                   !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_WOULD_BLOCK)) {
+            char *message = g_strdup_printf("Microphone monitor read failed: %s",
+                                             error->message);
+            set_status(message);
+            g_free(message);
+            g_clear_error(&error);
+            stop_monitoring(FALSE);
+            app.monitor_timer_id = 0;
+            return G_SOURCE_REMOVE;
+        }
+        g_clear_error(&error);
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+static gboolean start_monitoring(void) {
+    if (app.monitoring) return TRUE;
+    if (!app.have_pactl || !app.have_parec || !app.have_paplay) {
+        set_status("Microphone monitoring requires pactl, parec, and paplay.");
+        return FALSE;
+    }
+    const char *source = gtk_combo_box_get_active_id(GTK_COMBO_BOX(app.source_combo));
+    if (!source || !*source) {
+        set_status("Select a microphone before enabling live monitoring.");
+        return FALSE;
+    }
+
+    const char *rate_id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(app.rate_combo));
+    const char *rate = rate_id && *rate_id ? rate_id : "48000";
+    char *player_argv[] = {
+        "paplay", "--raw", "--format=s16le", "--channels=1",
+        "--rate", (char *)rate, NULL,
+    };
+    GSubprocessLauncher *player_launcher = g_subprocess_launcher_new(
+        G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
+        G_SUBPROCESS_FLAGS_STDERR_SILENCE);
+    GError *error = NULL;
+    app.monitor_player = g_subprocess_launcher_spawnv(
+        player_launcher, (const gchar * const *)player_argv, &error);
+    g_object_unref(player_launcher);
+    if (!app.monitor_player) {
+        char *message = g_strdup_printf("Could not start microphone monitor playback: %s",
+                                         error ? error->message : "unknown error");
+        set_status(message);
+        g_free(message);
+        g_clear_error(&error);
+        return FALSE;
+    }
+
+    char *capture_argv[] = {
+        "parec", "--raw", "--format=s16le", "--channels=1", "--rate",
+        (char *)rate, "--device", (char *)source, NULL,
+    };
+    GSubprocessLauncher *capture_launcher = g_subprocess_launcher_new(
+        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE);
+    app.monitor_capture = g_subprocess_launcher_spawnv(
+        capture_launcher, (const gchar * const *)capture_argv, &error);
+    g_object_unref(capture_launcher);
+    if (!app.monitor_capture) {
+        char *message = g_strdup_printf("Could not start microphone monitor capture: %s",
+                                         error ? error->message : "unknown error");
+        set_status(message);
+        g_free(message);
+        g_clear_error(&error);
+        stop_monitoring(FALSE);
+        return FALSE;
+    }
+
+    app.monitor_input = g_object_ref(
+        g_subprocess_get_stdout_pipe(app.monitor_capture));
+    app.monitor_output = g_object_ref(
+        g_subprocess_get_stdin_pipe(app.monitor_player));
+    if (!app.monitor_buffer) app.monitor_buffer = g_byte_array_new();
+    g_byte_array_set_size(app.monitor_buffer, 0);
+    app.monitor_buffer_offset = 0;
+    app.monitoring = TRUE;
+    gtk_widget_set_sensitive(app.source_combo, FALSE);
+    gtk_widget_set_sensitive(app.rate_combo, FALSE);
+    set_status("Live microphone monitoring is on. Lower speaker volume to avoid feedback.");
+    app.monitor_timer_id = g_timeout_add(10, poll_monitor, NULL);
+    return TRUE;
 }
 
 static gboolean start_recording(void) {
@@ -741,11 +998,16 @@ static void refresh_recordings(void) {
         GtkWidget *row = gtk_list_box_row_new();
         GtkWidget *label = gtk_label_new(entry);
         gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+        gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_MIDDLE);
+        gtk_label_set_single_line_mode(GTK_LABEL(label), TRUE);
+        gtk_label_set_max_width_chars(GTK_LABEL(label), 100);
+        gtk_widget_set_hexpand(label, TRUE);
         gtk_widget_set_margin_start(label, 6);
         gtk_widget_set_margin_end(label, 6);
         gtk_widget_set_margin_top(label, 5);
         gtk_widget_set_margin_bottom(label, 5);
         gtk_container_add(GTK_CONTAINER(row), label);
+        gtk_widget_set_hexpand(row, TRUE);
         g_object_set_data_full(G_OBJECT(row), "recording-path", path, g_free);
         gtk_list_box_insert(GTK_LIST_BOX(app.recordings_list), row, -1);
         if (restore_path && g_strcmp0(restore_path, path) == 0)
@@ -827,32 +1089,77 @@ static void load_waveform(const char *path) {
     gtk_widget_queue_draw(app.waveform);
 }
 
+static void install_ui_style(void) {
+    static const char css[] =
+        "#sound-record-window { background-color: #17121e; color: #f4effa; }\n"
+        "#sound-record-window frame { border: 1px solid #554366; border-radius: 8px; margin-top: 8px; }\n"
+        "#sound-record-window frame > label { color: #d7b8ff; padding: 0 7px; }\n"
+        "#sound-record-window button { background-image: none; background-color: #30243c; color: #f4effa; border: 1px solid #68547b; border-radius: 6px; padding: 6px 12px; }\n"
+        "#sound-record-window button:hover { background-color: #443254; }\n"
+        "#record-button { background-color: #7136b5; color: #ffffff; font-weight: bold; }\n"
+        "#record-button:hover { background-color: #8a4ed0; }\n"
+        "#monitor-button:checked { background-color: #9c3150; color: #ffffff; }\n"
+        "#input-level trough { min-height: 20px; background-color: #2b2435; border: 1px solid #554366; border-radius: 7px; }\n"
+        "#input-level progress { background-color: #16c6e8; border-radius: 6px; }\n"
+        "#input-level text { color: #ffffff; font-weight: bold; }\n"
+        "#sound-record-window entry, #sound-record-window combobox { min-height: 28px; }\n";
+    GtkCssProvider *provider = gtk_css_provider_new();
+    GError *error = NULL;
+    if (!gtk_css_provider_load_from_data(provider, css, -1, &error)) {
+        g_warning("Could not load SoundRecord UI style: %s", error->message);
+        g_clear_error(&error);
+        g_object_unref(provider);
+        return;
+    }
+    GdkScreen *screen = gtk_widget_get_screen(app.window);
+    gtk_style_context_add_provider_for_screen(
+        screen, GTK_STYLE_PROVIDER(provider),
+        GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(provider);
+}
+
 static gboolean draw_waveform(GtkWidget *widget, cairo_t *cr, gpointer data) {
     (void)data;
     GtkAllocation allocation;
     gtk_widget_get_allocation(widget, &allocation);
     const double width = allocation.width, height = allocation.height;
-    cairo_set_source_rgb(cr, 0.08, 0.09, 0.12);
+    cairo_set_source_rgb(cr, 0.06, 0.07, 0.10);
     cairo_paint(cr);
-    cairo_set_source_rgba(cr, 0.65, 0.68, 0.73, 0.35);
+    cairo_set_source_rgba(cr, 0.65, 0.78, 0.86, 0.60);
     cairo_move_to(cr, 0, height / 2);
     cairo_line_to(cr, width, height / 2);
     cairo_stroke(cr);
     if (!app.wave_points || !app.wave_points->len || width <= 1 || height <= 1)
         return FALSE;
-    cairo_set_source_rgb(cr, 0.57, 0.40, 0.94);
-    cairo_set_line_width(cr, 1.5);
+    cairo_set_source_rgba(cr, 0.05, 0.78, 0.98, 0.35);
     double center = height / 2.0;
     guint n = app.wave_points->len;
+    for (guint x = 0; x < (guint)width; ++x) {
+        guint start = (guint)((guint64)x * n / (guint)width);
+        guint end = MAX(start + 1,
+                        (guint)((guint64)(x + 1) * n / (guint)width));
+        end = MIN(end, n);
+        gfloat peak = 0;
+        for (guint j = start; j < end; ++j) {
+            peak = MAX(peak, g_array_index(app.wave_points, gfloat, j));
+        }
+        double amplitude = MAX(1.0, peak * (height * 0.45));
+        cairo_rectangle(cr, x, center - amplitude, 1.0, amplitude * 2.0);
+    }
+    cairo_fill(cr);
+    cairo_set_source_rgb(cr, 0.12, 0.88, 1.0);
+    cairo_set_line_width(cr, 1.5);
     for (gint direction = -1; direction <= 1; direction += 2) {
         for (guint x = 0; x < (guint)width; ++x) {
             guint start = (guint)((guint64)x * n / (guint)width);
-            guint end = MAX(start + 1, (guint)((guint64)(x + 1) * n / (guint)width));
+            guint end = MAX(start + 1,
+                            (guint)((guint64)(x + 1) * n / (guint)width));
             end = MIN(end, n);
             gfloat peak = 0;
-            for (guint j = start; j < end; ++j)
+            for (guint j = start; j < end; ++j) {
                 peak = MAX(peak, g_array_index(app.wave_points, gfloat, j));
-            double y = center + direction * peak * (height * 0.45);
+            }
+            double y = center + direction * MAX(1.0, peak * (height * 0.45));
             if (x == 0) cairo_move_to(cr, x, y);
             else cairo_line_to(cr, x, y);
         }
@@ -861,7 +1168,7 @@ static gboolean draw_waveform(GtkWidget *widget, cairo_t *cr, gpointer data) {
     return FALSE;
 }
 
-static void save_config(void) {
+static gboolean save_config(void) {
     GKeyFile *key = g_key_file_new();
     g_key_file_set_string(key, "General", "OutputDirectory",
                           gtk_entry_get_text(GTK_ENTRY(app.directory_entry)));
@@ -875,14 +1182,47 @@ static void save_config(void) {
                            gtk_combo_box_get_active(GTK_COMBO_BOX(app.quality_combo)));
     g_key_file_set_integer(key, "General", "GainPercent",
                            (gint)gtk_range_get_value(GTK_RANGE(app.gain_scale)));
-    char *data = g_key_file_to_data(key, NULL, NULL);
+    GError *error = NULL;
+    char *data = g_key_file_to_data(key, NULL, &error);
+    if (!data) {
+        set_status(error ? error->message : "Could not serialize recording settings.");
+        g_clear_error(&error);
+        g_key_file_unref(key);
+        return FALSE;
+    }
     char *parent = g_path_get_dirname(app.config_path);
-    g_mkdir_with_parents(parent, 0700);
-    g_file_set_contents(app.config_path, data, -1, NULL);
-    g_chmod(app.config_path, 0600);
+    if (g_mkdir_with_parents(parent, 0700) != 0) {
+        char *message = g_strdup_printf("Could not create settings folder: %s",
+                                        g_strerror(errno));
+        set_status(message);
+        g_free(message);
+        g_free(parent);
+        g_free(data);
+        g_key_file_unref(key);
+        return FALSE;
+    }
+    if (!g_file_set_contents(app.config_path, data, -1, &error)) {
+        set_status(error ? error->message : "Could not save recording settings.");
+        g_clear_error(&error);
+        g_free(parent);
+        g_free(data);
+        g_key_file_unref(key);
+        return FALSE;
+    }
+    if (g_chmod(app.config_path, 0600) != 0) {
+        char *message = g_strdup_printf("Settings saved, but permissions could not be restricted: %s",
+                                        g_strerror(errno));
+        set_status(message);
+        g_free(message);
+        g_free(parent);
+        g_free(data);
+        g_key_file_unref(key);
+        return FALSE;
+    }
     g_free(parent);
     g_free(data);
     g_key_file_unref(key);
+    return TRUE;
 }
 
 static char *default_output_directory(void) {
@@ -891,14 +1231,38 @@ static char *default_output_directory(void) {
     return g_build_filename(music, "GnuChanSoundRecord", NULL);
 }
 
+static void normalize_legacy_quoted_value(char *value) {
+    if (!value)
+        return;
+    gsize length = strlen(value);
+    if (length < 2 || value[0] != '"' || value[length - 1] != '"')
+        return;
+
+    char *read = value + 1;
+    char *write = value;
+    char *end = value + length - 1;
+    while (read < end) {
+        if (*read == '\\' && read + 1 < end &&
+            (read[1] == '"' || read[1] == '\\'))
+            read++;
+        *write++ = *read++;
+    }
+    *write = '\0';
+}
+
 static void load_config(void) {
     GKeyFile *key = g_key_file_new();
     if (g_key_file_load_from_file(key, app.config_path, G_KEY_FILE_NONE, NULL)) {
         char *path = g_key_file_get_string(key, "General", "OutputDirectory", NULL);
-        if (path && *path) gtk_entry_set_text(GTK_ENTRY(app.directory_entry), path);
         char *rate = g_key_file_get_string(key, "General", "SampleRate", NULL);
         char *depth = g_key_file_get_string(key, "General", "BitDepth", NULL);
         char *format = g_key_file_get_string(key, "General", "Format", NULL);
+        normalize_legacy_quoted_value(path);
+        normalize_legacy_quoted_value(rate);
+        normalize_legacy_quoted_value(depth);
+        normalize_legacy_quoted_value(format);
+        if (path && *path)
+            gtk_entry_set_text(GTK_ENTRY(app.directory_entry), path);
         gint quality = g_key_file_has_key(key, "General", "Quality", NULL)
             ? g_key_file_get_integer(key, "General", "Quality", NULL) : 1;
         gint gain = g_key_file_has_key(key, "General", "GainPercent", NULL)
@@ -934,14 +1298,23 @@ static void update_buttons(void) {
     gtk_button_set_label(GTK_BUTTON(app.play_button), app.player ? "Stop playback" : "Play");
     gtk_widget_set_sensitive(app.rename_button, selected && !app.recording);
     gtk_widget_set_sensitive(app.delete_button, selected && !app.recording);
-    gtk_widget_set_sensitive(app.source_combo, !app.recording);
+    gtk_widget_set_sensitive(app.source_combo,
+                             !app.recording && !app.monitoring);
     gtk_widget_set_sensitive(app.format_combo, !app.recording);
-    gtk_widget_set_sensitive(app.rate_combo, !app.recording);
+    gtk_widget_set_sensitive(app.rate_combo,
+                             !app.recording && !app.monitoring);
     gtk_widget_set_sensitive(app.depth_combo, !app.recording && app.depth_pcm);
     gtk_widget_set_sensitive(app.quality_combo,
                              !app.recording && app.quality_supported);
     gtk_widget_set_sensitive(app.directory_entry, !app.recording);
     gtk_widget_set_sensitive(app.browse_button, !app.recording);
+    gtk_widget_set_sensitive(app.monitor_button,
+                             app.have_pactl && app.have_parec &&
+                             app.have_paplay);
+    if (app.monitor_button) {
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(app.monitor_button),
+                                     app.monitoring);
+    }
 }
 
 static void on_row_selected(GtkListBox *box, GtkListBoxRow *row, gpointer data) {
@@ -969,6 +1342,17 @@ static void on_pause_clicked(GtkButton *button, gpointer data) {
 static void on_stop_clicked(GtkButton *button, gpointer data) {
     (void)button; (void)data;
     stop_recording();
+}
+
+static void on_monitor_toggled(GtkToggleButton *button, gpointer data) {
+    (void)data;
+    if (gtk_toggle_button_get_active(button)) {
+        if (!start_monitoring()) {
+            gtk_toggle_button_set_active(button, FALSE);
+        }
+    } else if (app.monitoring) {
+        stop_monitoring(TRUE);
+    }
 }
 
 static void playback_waited(GObject *source, GAsyncResult *result, gpointer data) {
@@ -1101,9 +1485,10 @@ static void on_browse_clicked(GtkButton *button, gpointer data) {
         char *path = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
         gtk_entry_set_text(GTK_ENTRY(app.directory_entry), path);
         g_free(path);
-        save_config();
-        refresh_recordings();
-        set_status("Recording folder changed.");
+        if (save_config()) {
+            refresh_recordings();
+            set_status("Recording folder changed.");
+        }
     }
     gtk_widget_destroy(dialog);
 }
@@ -1118,7 +1503,7 @@ static void on_directory_changed(GtkEditable *editable, gpointer data) {
 static void on_format_changed(GtkComboBox *combo, gpointer data) {
     (void)combo; (void)data;
     update_depth_controls();
-    save_config();
+    if (app.ui_ready) save_config();
     update_buttons();
 }
 
@@ -1185,25 +1570,36 @@ static void add_depth_option(const char *id, const char *label) {
 
 static void build_ui(GtkApplication *application) {
     app.window = gtk_application_window_new(application);
+    gtk_widget_set_name(app.window, "sound-record-window");
+    install_ui_style();
     gtk_window_set_title(GTK_WINDOW(app.window), "GnuChan Sound Record");
-    gtk_window_set_default_size(GTK_WINDOW(app.window), 900, 680);
+    gtk_window_set_default_size(GTK_WINDOW(app.window), 960, 720);
     gtk_window_set_position(GTK_WINDOW(app.window), GTK_WIN_POS_CENTER);
     g_signal_connect(app.window, "key-press-event", G_CALLBACK(on_key_press), NULL);
-    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
-    gtk_container_set_border_width(GTK_CONTAINER(root), 14);
+    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_container_set_border_width(GTK_CONTAINER(root), 16);
     gtk_container_add(GTK_CONTAINER(app.window), root);
 
+    GtkWidget *settings_frame = gtk_frame_new("Recording settings");
+    gtk_frame_set_label_align(GTK_FRAME(settings_frame), 0.04f, 0.5f);
+    gtk_box_pack_start(GTK_BOX(root), settings_frame, FALSE, FALSE, 0);
     GtkWidget *settings = gtk_grid_new();
-    gtk_grid_set_row_spacing(GTK_GRID(settings), 7);
-    gtk_grid_set_column_spacing(GTK_GRID(settings), 8);
-    gtk_box_pack_start(GTK_BOX(root), settings, FALSE, FALSE, 0);
+    gtk_grid_set_row_spacing(GTK_GRID(settings), 6);
+    gtk_grid_set_column_spacing(GTK_GRID(settings), 10);
+    gtk_container_set_border_width(GTK_CONTAINER(settings), 10);
+    gtk_container_add(GTK_CONTAINER(settings_frame), settings);
+
     GtkWidget *source_label = gtk_label_new("Microphone");
     gtk_label_set_xalign(GTK_LABEL(source_label), 0.0f);
     app.source_combo = gtk_combo_box_text_new();
+    constrain_combo_text(app.source_combo, 30);
+    gtk_widget_set_size_request(app.source_combo, 260, -1);
     GtkWidget *refresh = gtk_button_new_with_label("Refresh");
+    gtk_widget_set_hexpand(app.source_combo, TRUE);
+    gtk_widget_set_tooltip_text(refresh, "Rediscover available microphone sources");
     gtk_grid_attach(GTK_GRID(settings), source_label, 0, 0, 1, 1);
-    gtk_grid_attach(GTK_GRID(settings), app.source_combo, 1, 0, 1, 1);
-    gtk_grid_attach(GTK_GRID(settings), refresh, 2, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(settings), app.source_combo, 1, 0, 3, 1);
+    gtk_grid_attach(GTK_GRID(settings), refresh, 4, 0, 1, 1);
     g_signal_connect(refresh, "clicked", G_CALLBACK(on_refresh_sources_clicked), NULL);
 
     app.format_combo = gtk_combo_box_text_new();
@@ -1227,13 +1623,30 @@ static void build_ui(GtkApplication *application) {
     GtkWidget *rate_label = gtk_label_new("Sample rate");
     app.depth_label = gtk_label_new("PCM bit depth");
     app.quality_label = gtk_label_new("Encoding quality");
-    GtkWidget *labels[] = {format_label, rate_label, app.depth_label, app.quality_label};
-    GtkWidget *controls[] = {app.format_combo, app.rate_combo, app.depth_combo, app.quality_combo};
-    for (guint row = 0; row < G_N_ELEMENTS(labels); ++row) {
-        gtk_label_set_xalign(GTK_LABEL(labels[row]), 0.0f);
-        gtk_grid_attach(GTK_GRID(settings), labels[row], 0, (gint)row + 1, 1, 1);
-        gtk_grid_attach(GTK_GRID(settings), controls[row], 1, (gint)row + 1, 2, 1);
+    GtkWidget *setting_labels[] = {
+        format_label, rate_label, app.depth_label, app.quality_label
+    };
+    GtkWidget *setting_controls[] = {
+        app.format_combo, app.rate_combo, app.depth_combo, app.quality_combo
+    };
+    for (guint i = 0; i < G_N_ELEMENTS(setting_labels); ++i) {
+        gtk_label_set_xalign(GTK_LABEL(setting_labels[i]), 0.0f);
+        gtk_label_set_ellipsize(GTK_LABEL(setting_labels[i]),
+                                PANGO_ELLIPSIZE_END);
+        gtk_widget_set_hexpand(setting_controls[i], TRUE);
     }
+    gtk_widget_set_tooltip_text(app.depth_label,
+                                "PCM bit depth (not applicable to lossy codecs)");
+    gtk_widget_set_tooltip_text(app.quality_label,
+                                "Encoding quality (not used by WAV)");
+    gtk_grid_attach(GTK_GRID(settings), format_label, 0, 1, 1, 1);
+    gtk_grid_attach(GTK_GRID(settings), app.format_combo, 1, 1, 1, 1);
+    gtk_grid_attach(GTK_GRID(settings), rate_label, 2, 1, 1, 1);
+    gtk_grid_attach(GTK_GRID(settings), app.rate_combo, 3, 1, 2, 1);
+    gtk_grid_attach(GTK_GRID(settings), app.depth_label, 0, 2, 1, 1);
+    gtk_grid_attach(GTK_GRID(settings), app.depth_combo, 1, 2, 1, 1);
+    gtk_grid_attach(GTK_GRID(settings), app.quality_label, 2, 2, 1, 1);
+    gtk_grid_attach(GTK_GRID(settings), app.quality_combo, 3, 2, 2, 1);
     g_signal_connect(app.format_combo, "changed", G_CALLBACK(on_format_changed), NULL);
     g_signal_connect(app.rate_combo, "changed", G_CALLBACK(on_options_changed), NULL);
     g_signal_connect(app.depth_combo, "changed", G_CALLBACK(on_options_changed), NULL);
@@ -1244,14 +1657,18 @@ static void build_ui(GtkApplication *application) {
     gtk_scale_set_value_pos(GTK_SCALE(app.gain_scale), GTK_POS_RIGHT);
     gtk_scale_set_digits(GTK_SCALE(app.gain_scale), 0);
     gtk_range_set_value(GTK_RANGE(app.gain_scale), 100);
-    gtk_grid_attach(GTK_GRID(settings), gain_label, 0, 5, 1, 1);
-    gtk_grid_attach(GTK_GRID(settings), app.gain_scale, 1, 5, 2, 1);
+    gtk_grid_attach(GTK_GRID(settings), gain_label, 0, 3, 1, 1);
+    gtk_grid_attach(GTK_GRID(settings), app.gain_scale, 1, 3, 4, 1);
     g_signal_connect(app.gain_scale, "value-changed", G_CALLBACK(on_gain_changed), NULL);
 
     GtkWidget *folder_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     app.directory_entry = gtk_entry_new();
     app.browse_button = gtk_button_new_with_label("Browse…");
-    gtk_box_pack_start(GTK_BOX(folder_row), gtk_label_new("Save to"), FALSE, FALSE, 0);
+    GtkWidget *folder_label = gtk_label_new("Save recordings to");
+    gtk_label_set_xalign(GTK_LABEL(folder_label), 0.0f);
+    gtk_widget_set_tooltip_text(app.directory_entry,
+                                "Folder where new recordings will be saved");
+    gtk_box_pack_start(GTK_BOX(folder_row), folder_label, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(folder_row), app.directory_entry, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(folder_row), app.browse_button, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(root), folder_row, FALSE, FALSE, 0);
@@ -1260,41 +1677,71 @@ static void build_ui(GtkApplication *application) {
 
     GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     app.record_button = gtk_button_new_with_label("Record");
+    gtk_widget_set_name(app.record_button, "record-button");
     app.pause_button = gtk_button_new_with_label("Pause");
     app.stop_button = gtk_button_new_with_label("Stop");
+    app.monitor_button = gtk_toggle_button_new_with_label("Monitor mic");
+    gtk_widget_set_name(app.monitor_button, "monitor-button");
+    gtk_widget_set_tooltip_text(app.monitor_button,
+        "Listen to the selected microphone while adjusting software gain. "
+        "Use headphones or lower speaker volume to prevent feedback.");
     app.duration_label = gtk_label_new("00:00");
     gtk_widget_set_size_request(app.duration_label, 76, -1);
+    gtk_label_set_xalign(GTK_LABEL(app.duration_label), 0.5f);
     gtk_box_pack_start(GTK_BOX(actions), app.record_button, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(actions), app.pause_button, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(actions), app.stop_button, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(actions), app.monitor_button, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(actions), app.duration_label, FALSE, FALSE, 5);
-    app.meter = gtk_progress_bar_new();
-    gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(app.meter), TRUE);
-    gtk_progress_bar_set_text(GTK_PROGRESS_BAR(app.meter), "Input level");
-    gtk_box_pack_start(GTK_BOX(actions), app.meter, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(root), actions, FALSE, FALSE, 0);
+
+    GtkWidget *meter_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    GtkWidget *meter_label = gtk_label_new("Input level");
+    gtk_label_set_xalign(GTK_LABEL(meter_label), 0.0f);
+    gtk_widget_set_size_request(meter_label, 100, -1);
+    app.meter = gtk_progress_bar_new();
+    gtk_widget_set_name(app.meter, "input-level");
+    gtk_widget_set_size_request(app.meter, -1, 22);
+    gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(app.meter), TRUE);
+    gtk_progress_bar_set_text(GTK_PROGRESS_BAR(app.meter), "0%");
+    gtk_widget_set_hexpand(app.meter, TRUE);
+    gtk_box_pack_start(GTK_BOX(meter_row), meter_label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(meter_row), app.meter, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(root), meter_row, FALSE, FALSE, 0);
     g_signal_connect(app.record_button, "clicked", G_CALLBACK(on_record_clicked), NULL);
     g_signal_connect(app.pause_button, "clicked", G_CALLBACK(on_pause_clicked), NULL);
     g_signal_connect(app.stop_button, "clicked", G_CALLBACK(on_stop_clicked), NULL);
+    g_signal_connect(app.monitor_button, "toggled",
+                     G_CALLBACK(on_monitor_toggled), NULL);
 
     GtkWidget *wave_frame = gtk_frame_new("Waveform");
     app.waveform = gtk_drawing_area_new();
-    gtk_widget_set_size_request(app.waveform, -1, 120);
+    gtk_widget_set_size_request(app.waveform, -1, 88);
     gtk_container_add(GTK_CONTAINER(wave_frame), app.waveform);
-    gtk_box_pack_start(GTK_BOX(root), wave_frame, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(root), wave_frame, FALSE, TRUE, 0);
     g_signal_connect(app.waveform, "draw", G_CALLBACK(draw_waveform), NULL);
 
     GtkWidget *files_frame = gtk_frame_new("Recordings");
+    gtk_frame_set_label_align(GTK_FRAME(files_frame), 0.04f, 0.5f);
     GtkWidget *file_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
-                                   GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
-    gtk_widget_set_size_request(scroll, -1, 160);
+                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(scroll), 96);
+    gtk_widget_set_vexpand(scroll, TRUE);
     app.recordings_list = gtk_list_box_new();
     gtk_list_box_set_selection_mode(GTK_LIST_BOX(app.recordings_list), GTK_SELECTION_SINGLE);
+    gtk_widget_set_hexpand(app.recordings_list, TRUE);
+    gtk_widget_set_vexpand(app.recordings_list, TRUE);
     gtk_container_add(GTK_CONTAINER(scroll), app.recordings_list);
     gtk_box_pack_start(GTK_BOX(file_box), scroll, TRUE, TRUE, 0);
     GtkWidget *file_actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_name(file_actions, "recordings-actions");
+    gtk_widget_set_halign(file_actions, GTK_ALIGN_START);
+    gtk_widget_set_margin_start(file_actions, 8);
+    gtk_widget_set_margin_end(file_actions, 8);
+    gtk_widget_set_margin_top(file_actions, 6);
+    gtk_widget_set_margin_bottom(file_actions, 8);
     app.play_button = gtk_button_new_with_label("Play");
     app.rename_button = gtk_button_new_with_label("Rename");
     app.delete_button = gtk_button_new_with_label("Delete");
@@ -1312,8 +1759,13 @@ static void build_ui(GtkApplication *application) {
     app.status_label = gtk_label_new("");
     gtk_label_set_xalign(GTK_LABEL(app.status_label), 0.0f);
     gtk_label_set_ellipsize(GTK_LABEL(app.status_label), PANGO_ELLIPSIZE_MIDDLE);
+    gtk_label_set_single_line_mode(GTK_LABEL(app.status_label), TRUE);
     gtk_box_pack_start(GTK_BOX(root), app.status_label, FALSE, FALSE, 0);
     app.sources = gtk_list_store_new(2, G_TYPE_STRING, G_TYPE_STRING);
+    g_signal_connect(app.source_combo, "changed",
+                     G_CALLBACK(set_source_tooltip), NULL);
+    gtk_widget_set_tooltip_text(app.waveform,
+                                "Live waveform while recording; selected recording preview when idle");
     gtk_widget_show_all(app.window);
     app.ui_ready = TRUE;
     load_config();
@@ -1335,6 +1787,9 @@ static void application_activate(GtkApplication *application, gpointer data) {
 }
 
 static int self_test(void) {
+    char legacy_path[] = "\"/home/test/my\\\\recordings\"";
+    normalize_legacy_quoted_value(legacy_path);
+    if (strcmp(legacy_path, "/home/test/my\\recordings") != 0) return 9;
     if (!contains_encoder(" A..... libmp3lame MP3 encoder\n A..... flac FLAC encoder",
                           "libmp3lame")) return 1;
     if (contains_encoder(" A..... libmp3lame MP3 encoder", "libmp3")) return 2;
@@ -1416,6 +1871,7 @@ int main(int argc, char **argv) {
         "org.gnuchanos.GnuChanSoundRecord", G_APPLICATION_DEFAULT_FLAGS);
     g_signal_connect(application, "activate", G_CALLBACK(application_activate), NULL);
     int status = g_application_run(G_APPLICATION(application), argc, argv);
+    stop_monitoring(FALSE);
     if (app.recording) stop_recording();
     if (app.player) stop_playback();
     if (app.capture_file) {
@@ -1427,6 +1883,7 @@ int main(int argc, char **argv) {
     if (app.timer_id) g_source_remove(app.timer_id);
     if (app.wave_points) g_array_unref(app.wave_points);
     if (app.sources) g_object_unref(app.sources);
+    if (app.monitor_buffer) g_byte_array_unref(app.monitor_buffer);
     g_free(app.working_path);
     g_free(app.final_path);
     g_free(app.selected_path);
