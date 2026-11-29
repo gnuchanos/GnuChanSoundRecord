@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include <gtk/gtk.h>
 #include <gio/gio.h>
+
+#include "gnuchan_lang.h"
 #include <gio/gunixinputstream.h>
 #include <errno.h>
 #include <math.h>
@@ -60,6 +62,7 @@ typedef struct {
     char *encoder_output;
     guint timer_id;
     guint monitor_timer_id;
+    guint stop_timeout_id;
     guint monitor_buffer_offset;
     guint64 frames_written;
     guint frames_to_wave;
@@ -520,6 +523,10 @@ static void finish_recording(void) {
         g_source_remove(app.timer_id);
         app.timer_id = 0;
     }
+    if (app.stop_timeout_id) {
+        g_source_remove(app.stop_timeout_id);
+        app.stop_timeout_id = 0;
+    }
     g_clear_object(&app.capture_stream);
     g_clear_object(&app.capture);
     finalize_capture_file();
@@ -535,6 +542,9 @@ static void finish_recording(void) {
         gboolean success = convert_recording(app.working_path, app.final_path,
                     format, app.sample_rate, quality, &message);
         if (success) {
+            if (!g_str_equal(format, "wav")) {
+                g_unlink(app.working_path);
+            }
             char *text = g_strdup_printf("Saved %s", app.final_path);
             set_status(text);
             g_free(text);
@@ -618,8 +628,10 @@ static gboolean poll_capture(gpointer data) {
             NULL, &error);
         if (n > 0) {
             got_data = TRUE;
-            if (!app.paused && app.capture_file &&
-                !append_captured_samples(buffer, (gsize)n)) {
+            if (app.paused) {
+                app.pending_length = 0;
+            } else if (app.capture_file &&
+                       !append_captured_samples(buffer, (gsize)n)) {
                 set_status("WAV size limit reached or disk write failed; stopping recording.");
                 app.stop_requested = TRUE;
                 if (app.capture) g_subprocess_force_exit(app.capture);
@@ -631,6 +643,9 @@ static gboolean poll_capture(gpointer data) {
             app.stream_eof = TRUE;
             if (!app.stop_requested) {
                 app.stop_requested = TRUE;
+                app.recording = FALSE;
+                app.paused = FALSE;
+                update_buttons();
                 if (app.capture) start_wait_for_capture();
                 set_status("Audio capture ended unexpectedly.");
             }
@@ -917,6 +932,7 @@ static gboolean start_recording(void) {
         return FALSE;
     }
     app.capture_stream = g_object_ref(g_subprocess_get_stdout_pipe(app.capture));
+    if (app.wave_points) g_array_unref(app.wave_points);
     app.wave_points = g_array_new(FALSE, FALSE, sizeof(gfloat));
     app.frames_written = 0;
     app.data_bytes = 0;
@@ -935,15 +951,34 @@ static gboolean start_recording(void) {
     return TRUE;
 }
 
+static gboolean force_exit_capture_timeout(gpointer data) {
+    (void)data;
+    app.stop_timeout_id = 0;
+    if (app.capture) {
+        g_subprocess_force_exit(app.capture);
+        start_wait_for_capture();
+    }
+    return G_SOURCE_REMOVE;
+}
+
 static void stop_recording(void) {
     if (!app.recording || app.stop_requested) return;
     app.stop_requested = TRUE;
     app.recording = FALSE;
-    app.paused = FALSE;
     if (app.capture) {
-        g_subprocess_force_exit(app.capture);
+        const char *identifier = g_subprocess_get_identifier(app.capture);
+        long pid = identifier ? strtol(identifier, NULL, 10) : -1;
+        if (app.paused && pid > 0) {
+            kill((pid_t)pid, SIGCONT);
+        }
+        app.paused = FALSE;
+        g_subprocess_send_signal(app.capture, SIGTERM);
         start_wait_for_capture();
+        if (!app.stop_timeout_id) {
+            app.stop_timeout_id = g_timeout_add_seconds(3, force_exit_capture_timeout, NULL);
+        }
     } else {
+        app.paused = FALSE;
         app.stream_eof = TRUE;
         app.child_exited = TRUE;
     }
@@ -1089,26 +1124,52 @@ static void load_waveform(const char *path) {
     gtk_widget_queue_draw(app.waveform);
 }
 
+static char g_theme_bg[16]="#17121e", g_theme_panel[16]="#211b2b", g_theme_field[16]="#2a2235", g_theme_edge[16]="#554366", g_theme_text[16]="#f4effa", g_theme_muted[16]="#b8a9c9", g_theme_accent[16]="#a855f7", g_theme_sel[16]="#3a2d4d";
+static double g_theme_accent_r=0.66, g_theme_accent_g=0.33, g_theme_accent_b=0.97, g_theme_bg_r=0.09, g_theme_bg_g=0.07, g_theme_bg_b=0.12;
+
 static void install_ui_style(void) {
-    static const char css[] =
-        "#sound-record-window { background-color: #17121e; color: #f4effa; }\n"
-        "#sound-record-window frame { border: 1px solid #554366; border-radius: 8px; margin-top: 8px; }\n"
-        "#sound-record-window frame > label { color: #d7b8ff; padding: 0 7px; }\n"
-        "#sound-record-window button { background-image: none; background-color: #30243c; color: #f4effa; border: 1px solid #68547b; border-radius: 6px; padding: 6px 12px; }\n"
-        "#sound-record-window button:hover { background-color: #443254; }\n"
-        "#record-button { background-color: #7136b5; color: #ffffff; font-weight: bold; }\n"
-        "#record-button:hover { background-color: #8a4ed0; }\n"
-        "#monitor-button:checked { background-color: #9c3150; color: #ffffff; }\n"
-        "#input-level trough { min-height: 20px; background-color: #2b2435; border: 1px solid #554366; border-radius: 7px; }\n"
-        "#input-level progress { background-color: #16c6e8; border-radius: 6px; }\n"
-        "#input-level text { color: #ffffff; font-weight: bold; }\n"
-        "#sound-record-window entry, #sound-record-window combobox { min-height: 28px; }\n";
+    gchar *css = g_strdup_printf(
+        "#sound-record-window { background-color: %s; color: %s; }\n"
+        "#sound-record-window frame { background-color: %s; border: 1px solid %s; border-radius: 8px; margin-top: 8px; }\n"
+        "#sound-record-window frame > border { background-color: %s; border: 1px solid %s; border-radius: 8px; }\n"
+        "#sound-record-window frame > label { color: %s; padding: 0 7px; }\n"
+        "#sound-record-window button { background-image: none; background-color: %s; color: %s; border: 1px solid %s; border-radius: 6px; padding: 6px 12px; box-shadow: none; }\n"
+        "#sound-record-window button:hover { background-color: %s; color: %s; }\n"
+        "#sound-record-window button:checked, #sound-record-window button:active { background-color: %s; color: %s; }\n"
+        "#record-button { background-image: none; background-color: %s; color: %s; font-weight: bold; border: 1px solid %s; }\n"
+        "#record-button:hover { background-color: %s; color: %s; }\n"
+        "#monitor-button:checked { background-color: %s; color: %s; }\n"
+        "#sound-record-window entry, #sound-record-window spinbutton, #sound-record-window combobox, #sound-record-window combobox box { background-image: none; background-color: %s; color: %s; border: 1px solid %s; border-radius: 6px; min-height: 28px; box-shadow: none; }\n"
+        "#sound-record-window scale trough { min-height: 8px; background-image: none; background-color: %s; border: 1px solid %s; border-radius: 7px; }\n"
+        "#sound-record-window scale highlight { background-image: none; background-color: %s; border-radius: 7px; }\n"
+        "#sound-record-window scale slider { background-image: none; background-color: %s; border: 1px solid %s; border-radius: 10px; min-width: 18px; min-height: 18px; box-shadow: none; }\n"
+        "#sound-record-window progressbar trough, #input-level trough { min-height: 20px; background-image: none; background-color: %s; border: 1px solid %s; border-radius: 7px; }\n"
+        "#sound-record-window progressbar progress, #input-level progress { background-image: none; background-color: %s; border-radius: 6px; }\n"
+        "#sound-record-window textview, #sound-record-window textview text { background-color: %s; color: %s; }\n",
+        g_theme_bg, g_theme_text,
+        g_theme_panel, g_theme_edge,
+        g_theme_panel, g_theme_edge,
+        g_theme_accent,
+        g_theme_field, g_theme_text, g_theme_edge,
+        g_theme_sel, g_theme_text,
+        g_theme_sel, g_theme_text,
+        g_theme_accent, g_theme_bg, g_theme_accent,
+        g_theme_sel, g_theme_text,
+        g_theme_accent, g_theme_bg,
+        g_theme_field, g_theme_text, g_theme_edge,
+        g_theme_bg, g_theme_edge,
+        g_theme_accent,
+        g_theme_accent, g_theme_edge,
+        g_theme_bg, g_theme_edge,
+        g_theme_accent,
+        g_theme_field, g_theme_text);
     GtkCssProvider *provider = gtk_css_provider_new();
     GError *error = NULL;
     if (!gtk_css_provider_load_from_data(provider, css, -1, &error)) {
         g_warning("Could not load SoundRecord UI style: %s", error->message);
         g_clear_error(&error);
         g_object_unref(provider);
+        g_free(css);
         return;
     }
     GdkScreen *screen = gtk_widget_get_screen(app.window);
@@ -1116,6 +1177,7 @@ static void install_ui_style(void) {
         screen, GTK_STYLE_PROVIDER(provider),
         GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     g_object_unref(provider);
+    g_free(css);
 }
 
 static gboolean draw_waveform(GtkWidget *widget, cairo_t *cr, gpointer data) {
@@ -1123,15 +1185,15 @@ static gboolean draw_waveform(GtkWidget *widget, cairo_t *cr, gpointer data) {
     GtkAllocation allocation;
     gtk_widget_get_allocation(widget, &allocation);
     const double width = allocation.width, height = allocation.height;
-    cairo_set_source_rgb(cr, 0.06, 0.07, 0.10);
+    cairo_set_source_rgb(cr, g_theme_bg_r, g_theme_bg_g, g_theme_bg_b);
     cairo_paint(cr);
-    cairo_set_source_rgba(cr, 0.65, 0.78, 0.86, 0.60);
+    cairo_set_source_rgba(cr, g_theme_accent_r, g_theme_accent_g, g_theme_accent_b, 0.30);
     cairo_move_to(cr, 0, height / 2);
     cairo_line_to(cr, width, height / 2);
     cairo_stroke(cr);
     if (!app.wave_points || !app.wave_points->len || width <= 1 || height <= 1)
         return FALSE;
-    cairo_set_source_rgba(cr, 0.05, 0.78, 0.98, 0.35);
+    cairo_set_source_rgba(cr, g_theme_accent_r, g_theme_accent_g, g_theme_accent_b, 0.35);
     double center = height / 2.0;
     guint n = app.wave_points->len;
     for (guint x = 0; x < (guint)width; ++x) {
@@ -1147,7 +1209,7 @@ static gboolean draw_waveform(GtkWidget *widget, cairo_t *cr, gpointer data) {
         cairo_rectangle(cr, x, center - amplitude, 1.0, amplitude * 2.0);
     }
     cairo_fill(cr);
-    cairo_set_source_rgb(cr, 0.12, 0.88, 1.0);
+    cairo_set_source_rgb(cr, g_theme_accent_r, g_theme_accent_g, g_theme_accent_b);
     cairo_set_line_width(cr, 1.5);
     for (gint direction = -1; direction <= 1; direction += 2) {
         for (guint x = 0; x < (guint)width; ++x) {
@@ -1248,6 +1310,102 @@ static void normalize_legacy_quoted_value(char *value) {
         *write++ = *read++;
     }
     *write = '\0';
+}
+
+
+static void apply_system_theme(void) {
+    typedef struct { const char *name,*bg,*panel,*field,*edge,*text,*muted,*accent,*sel; } P;
+    static const P presets[] = {
+        {"Purple","#160b24","#241235","#2f1a45","#6f3fa8","#efe4fb","#b89fd0","#c77dff","#3b2257"},
+        {"Black", "#0f0f10","#19191b","#242428","#4a4a50","#f2f2f2","#b0b0b0","#d0d0d0","#2f2f34"},
+        {"White", "#f0f0f2","#ffffff","#e6e6ea","#b5b5bd","#18181b","#5f5f66","#3f3f46","#d8d8de"},
+        {"Gray",  "#111214","#1b1d21","#262a30","#555b66","#f0f2f5","#b0b6c0","#9aa3b2","#333842"},
+        {"Blue",  "#121b26","#1d2b3a","#26384c","#4f7ea8","#eaf2fa","#a8bfd6","#55a5ff","#314a63"},
+        {"Green", "#132018","#1d3025","#274033","#5a936d","#eaf5ee","#a9c5b2","#5bd27a","#325342"},
+        {"Orange","#221810","#312317","#3d2d1d","#a9784a","#f7efe8","#ccb29a","#ff9c52","#4e3926"},
+        {"Yellow","#211f10","#302d17","#3c3820","#988f48","#f7f4e4","#c9c29a","#e7c43c","#4d4728"},
+        {"Red",   "#221416","#312024","#3d282d","#a85f68","#f7ecee","#ccaeb3","#ff6678","#4e3339"},
+        {"Pink",  "#23161d","#32212b","#3e2936","#a86584","#f7edf2","#ccafbd","#ff78b7","#503543"},
+    };
+    const char *xdg=g_getenv("XDG_CONFIG_HOME"); const char *home=g_get_home_dir();
+    gchar *path = (xdg&&*xdg)?g_build_filename(xdg,"GnuChanSettings","system.conf",NULL):g_build_filename(home?home:"",".config","GnuChanSettings","system.conf",NULL);
+    gchar *contents=NULL; gsize len=0; char name[64]="Purple";
+    if (g_file_get_contents(path,&contents,&len,NULL)) {
+        gchar **lines=g_strsplit(contents,"\n",-1);
+        for(int i=0;lines[i];i++){ gchar *t=g_strstrip(g_strdup(lines[i])); if(g_str_has_prefix(t,"ThemeColor")){ char *eq=strchr(t,'='); if(eq){ char *v=g_strstrip(g_strdup(eq+1)); g_strdelimit(v,"\"' \t\r", ' '); g_strstrip(v); if(*v){ g_strlcpy(name,v,sizeof(name)); } g_free(v);} g_free(t); break;} g_free(t);} 
+        g_strfreev(lines); g_free(contents);
+    }
+    g_free(path);
+    const P *p=&presets[0]; for(guint i=0;i<G_N_ELEMENTS(presets);i++) if(strcmp(presets[i].name,name)==0){p=&presets[i];break;}
+    g_strlcpy(g_theme_bg, p->bg, sizeof(g_theme_bg));
+    g_strlcpy(g_theme_panel, p->panel, sizeof(g_theme_panel));
+    g_strlcpy(g_theme_field, p->field, sizeof(g_theme_field));
+    g_strlcpy(g_theme_edge, p->edge, sizeof(g_theme_edge));
+    g_strlcpy(g_theme_text, p->text, sizeof(g_theme_text));
+    g_strlcpy(g_theme_muted, p->muted, sizeof(g_theme_muted));
+    g_strlcpy(g_theme_accent, p->accent, sizeof(g_theme_accent));
+    g_strlcpy(g_theme_sel, p->sel, sizeof(g_theme_sel));
+    { unsigned int r=0,g=0,bv=0; if(sscanf(p->accent,"#%02x%02x%02x",&r,&g,&bv)==3){g_theme_accent_r=r/255.0; g_theme_accent_g=g/255.0; g_theme_accent_b=bv/255.0;} }
+    { unsigned int r=0,g=0,bv=0; if(sscanf(p->bg,"#%02x%02x%02x",&r,&g,&bv)==3){g_theme_bg_r=r/255.0; g_theme_bg_g=g/255.0; g_theme_bg_b=bv/255.0;} }
+    gchar *css=g_strdup_printf(
+        "* { background-image: none; box-shadow: none; text-shadow: none; border-image: none; }"
+        "window, .background, #sound-record-window { background-color: %s; color: %s; }"
+        "#sound-record-window * { border-color: %s; }"
+        "frame, frame > border, .frame { background-color: %s; border: 1px solid %s; color: %s; }"
+        "label, button label, combobox cellview, combobox button label { color: %s; background-color: transparent; }"
+        "frame > label { color: %s; font-weight: 600; background-color: transparent; }"
+        "button { background-color: %s; color: %s; border: 1px solid %s; border-radius: 6px; padding: 6px 12px; }"
+        "button * { background-color: transparent; }"
+        "button:hover { background-color: %s; color: %s; }"
+        "button:hover * { background-color: transparent; }"
+        "button:checked, button:active { background-color: %s; color: %s; }"
+        "button:checked *, button:active * { background-color: transparent; }"
+        "entry, spinbutton, textview, textview text { background-color: %s; color: %s; border: 1px solid %s; }"
+        "combobox, combobox button, combobox box { background-color: %s; color: %s; border: 1px solid %s; }"
+        "combobox button, combobox button:focus, combobox button:hover { background-color: %s; color: %s; border: 1px solid %s; }"
+        "combobox cellview, combobox button cellview { color: %s; background-color: transparent; }"
+        "treeview, treeview.view, .view, list, row, listbox, listbox row, scrolledwindow, viewport { background-color: %s; color: %s; }"
+        "treeview:selected, .view:selected, row:selected, listbox row:selected { background-color: %s; color: %s; }"
+        "menu, .menu, .context-menu, popover, popover > box, combobox window, combobox window * { background-color: %s; color: %s; border-color: %s; }"
+        "menuitem, menuitem label, menuitem cellview { background-color: %s; color: %s; }"
+        "menuitem:hover, menuitem:hover label, menuitem:hover cellview { background-color: %s; color: %s; }"
+        "scale trough, progressbar trough, levelbar trough { background-color: %s; border: 1px solid %s; min-height: 8px; border-radius: 7px; }"
+        "scale highlight, progressbar progress, levelbar block.filled { background-color: %s; border-radius: 7px; }"
+        "scale slider { background-color: %s; border: 1px solid %s; border-radius: 10px; min-width: 18px; min-height: 18px; }"
+        "progressbar, #input-level { color: %s; }"
+        "progressbar text, progressbar > text, trough > text { color: %s; background-color: transparent; background-image: none; }"
+        "scrollbar, scrollbar slider, scrollbar trough { background-color: %s; border-color: %s; }"
+        "separator { background-color: %s; color: %s; }"
+        "tooltip, tooltip * { background-color: %s; color: %s; border-color: %s; }",
+        p->bg, p->text,          /* window */
+        p->edge,                 /* * border-color */
+        p->panel, p->edge, p->text, /* frame */
+        p->text,                 /* label */
+        p->muted,                /* frame > label */
+        p->field, p->text, p->edge, /* button */
+        p->sel, p->text,         /* button:hover */
+        p->accent, p->bg,        /* button:checked */
+        p->field, p->text, p->edge, /* entry */
+        p->field, p->text, p->edge, /* combobox */
+        p->field, p->text, p->edge, /* combobox button states */
+        p->text,                 /* combobox cellview */
+        p->field, p->text,       /* treeview/list */
+        p->sel, p->text,         /* selected */
+        p->panel, p->text, p->edge, /* menu/popover */
+        p->panel, p->text,       /* menuitem */
+        p->sel, p->text,         /* menuitem:hover */
+        p->bg, p->edge,          /* trough */
+        p->accent,               /* highlight */
+        p->accent, p->edge,      /* slider */
+        p->text,                 /* progressbar color */
+        p->text,                 /* progressbar text */
+        p->panel, p->edge,       /* scrollbar */
+        p->edge, p->edge,        /* separator */
+        p->panel, p->text, p->edge); /* tooltip */
+    GtkCssProvider *prov=gtk_css_provider_new();
+    gtk_css_provider_load_from_data(prov, css, -1, NULL);
+    gtk_style_context_add_provider_for_screen(gdk_screen_get_default(), GTK_STYLE_PROVIDER(prov), GTK_STYLE_PROVIDER_PRIORITY_USER);
+    g_object_unref(prov); g_free(css);
 }
 
 static void load_config(void) {
@@ -1571,6 +1729,7 @@ static void add_depth_option(const char *id, const char *label) {
 static void build_ui(GtkApplication *application) {
     app.window = gtk_application_window_new(application);
     gtk_widget_set_name(app.window, "sound-record-window");
+    apply_system_theme();
     install_ui_style();
     gtk_window_set_title(GTK_WINDOW(app.window), "GnuChan Sound Record");
     gtk_window_set_default_size(GTK_WINDOW(app.window), 960, 720);
@@ -1661,19 +1820,28 @@ static void build_ui(GtkApplication *application) {
     gtk_grid_attach(GTK_GRID(settings), app.gain_scale, 1, 3, 4, 1);
     g_signal_connect(app.gain_scale, "value-changed", G_CALLBACK(on_gain_changed), NULL);
 
+    GtkWidget *folder_frame = gtk_frame_new("Output");
+    gtk_box_pack_start(GTK_BOX(root), folder_frame, FALSE, FALSE, 0);
     GtkWidget *folder_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_container_set_border_width(GTK_CONTAINER(folder_row), 10);
+    gtk_container_add(GTK_CONTAINER(folder_frame), folder_row);
     app.directory_entry = gtk_entry_new();
     app.browse_button = gtk_button_new_with_label("Browse…");
-    GtkWidget *folder_label = gtk_label_new("Save recordings to");
+    GtkWidget *folder_label = gtk_label_new("Save to");
     gtk_label_set_xalign(GTK_LABEL(folder_label), 0.0f);
     gtk_widget_set_tooltip_text(app.directory_entry,
                                 "Folder where new recordings will be saved");
     gtk_box_pack_start(GTK_BOX(folder_row), folder_label, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(folder_row), app.directory_entry, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(folder_row), app.browse_button, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(root), folder_row, FALSE, FALSE, 0);
     g_signal_connect(app.browse_button, "clicked", G_CALLBACK(on_browse_clicked), NULL);
     g_signal_connect(app.directory_entry, "changed", G_CALLBACK(on_directory_changed), NULL);
+
+    GtkWidget *controls_frame = gtk_frame_new("Controls");
+    gtk_box_pack_start(GTK_BOX(root), controls_frame, FALSE, FALSE, 0);
+    GtkWidget *controls_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_container_set_border_width(GTK_CONTAINER(controls_box), 10);
+    gtk_container_add(GTK_CONTAINER(controls_frame), controls_box);
 
     GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     app.record_button = gtk_button_new_with_label("Record");
@@ -1692,8 +1860,8 @@ static void build_ui(GtkApplication *application) {
     gtk_box_pack_start(GTK_BOX(actions), app.pause_button, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(actions), app.stop_button, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(actions), app.monitor_button, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(actions), app.duration_label, FALSE, FALSE, 5);
-    gtk_box_pack_start(GTK_BOX(root), actions, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(actions), app.duration_label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(controls_box), actions, FALSE, FALSE, 0);
 
     GtkWidget *meter_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
     GtkWidget *meter_label = gtk_label_new("Input level");
@@ -1707,7 +1875,7 @@ static void build_ui(GtkApplication *application) {
     gtk_widget_set_hexpand(app.meter, TRUE);
     gtk_box_pack_start(GTK_BOX(meter_row), meter_label, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(meter_row), app.meter, TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(root), meter_row, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(controls_box), meter_row, FALSE, FALSE, 0);
     g_signal_connect(app.record_button, "clicked", G_CALLBACK(on_record_clicked), NULL);
     g_signal_connect(app.pause_button, "clicked", G_CALLBACK(on_pause_clicked), NULL);
     g_signal_connect(app.stop_button, "clicked", G_CALLBACK(on_stop_clicked), NULL);
@@ -1715,9 +1883,12 @@ static void build_ui(GtkApplication *application) {
                      G_CALLBACK(on_monitor_toggled), NULL);
 
     GtkWidget *wave_frame = gtk_frame_new("Waveform");
+    GtkWidget *wave_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_container_set_border_width(GTK_CONTAINER(wave_box), 8);
+    gtk_container_add(GTK_CONTAINER(wave_frame), wave_box);
     app.waveform = gtk_drawing_area_new();
-    gtk_widget_set_size_request(app.waveform, -1, 88);
-    gtk_container_add(GTK_CONTAINER(wave_frame), app.waveform);
+    gtk_widget_set_size_request(app.waveform, -1, 96);
+    gtk_box_pack_start(GTK_BOX(wave_box), app.waveform, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(root), wave_frame, FALSE, TRUE, 0);
     g_signal_connect(app.waveform, "draw", G_CALLBACK(draw_waveform), NULL);
 
@@ -1852,6 +2023,7 @@ static void print_dependencies(void) {
 }
 
 int main(int argc, char **argv) {
+    gnuchan_lang_init();
     if (argc > 1 && g_str_equal(argv[1], "--version")) {
         puts(GNUCHAN_SOUND_RECORD_VERSION);
         return 0;
@@ -1881,6 +2053,7 @@ int main(int argc, char **argv) {
     g_clear_object(&app.capture);
     g_clear_object(&app.player);
     if (app.timer_id) g_source_remove(app.timer_id);
+    if (app.stop_timeout_id) g_source_remove(app.stop_timeout_id);
     if (app.wave_points) g_array_unref(app.wave_points);
     if (app.sources) g_object_unref(app.sources);
     if (app.monitor_buffer) g_byte_array_unref(app.monitor_buffer);

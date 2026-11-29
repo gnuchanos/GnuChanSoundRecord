@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -12,6 +13,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PROGRAM = "GnuChanSoundRecord"
 DESKTOP_FILE = "gnuchansoundrecord.desktop"
+SOURCES = [ROOT / "src" / "main.c", ROOT / "src" / "gnuchan_lang.c"]
+PACKAGES = ["gtk+-3.0", "gio-unix-2.0"]
 
 
 def ensure_root(action: str) -> None:
@@ -30,24 +33,77 @@ def ensure_root(action: str) -> None:
     )
 
 
-def run_make(target: str) -> None:
-    result = subprocess.run(["make", "-C", str(ROOT), target], check=False)
-    if result.returncode:
+def run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
+    printable = " ".join(shlex.quote(str(c)) for c in cmd)
+    print("+", printable, flush=True)
+    result = subprocess.run(cmd, check=False, **kwargs)
+    if result.returncode != 0:
         raise SystemExit(result.returncode)
+    return result
+
+
+def pkg_flags() -> list[str]:
+    pkg = os.environ.get("PKG_CONFIG", "pkg-config")
+    probe = subprocess.run([pkg, "--exists", *PACKAGES], check=False)
+    if probe.returncode != 0:
+        raise SystemExit("error: install build-essential, pkg-config, libgtk-3-dev, and libglib2.0-dev")
+    out = subprocess.check_output([pkg, "--cflags", "--libs", *PACKAGES], text=True)
+    return shlex.split(out.strip())
+
+
+def build() -> Path:
+    cc = os.environ.get("CC", "cc")
+    cflags = shlex.split(os.environ.get("CFLAGS", "-O2 -g"))
+    flags = pkg_flags()
+    version = (ROOT / "version.txt").read_text(encoding="utf-8").strip()
+    output = ROOT / "build" / PROGRAM
+    output.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        cc, "-std=c11", "-Wall", "-Wextra", "-Wpedantic", *cflags,
+        f'-DGNUCHAN_SOUND_RECORD_VERSION="{version}"',
+        *[str(s) for s in SOURCES],
+        "-o", str(output),
+        *flags, "-lm",
+    ]
+    run(cmd, cwd=ROOT)
+    output.chmod(0o755)
+    return output
+
+
+# Backward-compatible name used by tests/install.py
+def run_make(target: str) -> None:
+    if target == "build":
+        build()
+    elif target == "check":
+        check()
+    else:
+        raise SystemExit(f"unsupported target: {target}")
+
+
+def check() -> None:
+    binary = build()
+    run([str(binary), "--version"], cwd=ROOT)
+    run([str(binary), "--self-test"], cwd=ROOT)
+    run([str(binary), "--check-dependencies"], cwd=ROOT)
+    test_script = ROOT / "tests" / "install.py"
+    if test_script.exists():
+        run([sys.executable, str(test_script)], cwd=ROOT)
 
 
 def install() -> None:
     ensure_root("install")
-    prefix = Path(os.environ.get("PREFIX", "/usr/local"))
-    destdir = Path(os.environ["DESTDIR"]) if os.environ.get("DESTDIR") else None
-
     binary = ROOT / "build" / PROGRAM
+    if not binary.is_file():
+        build()
+        binary = ROOT / "build" / PROGRAM
     desktop = ROOT / DESKTOP_FILE
     if not binary.is_file():
         raise SystemExit(f"error: built executable not found: {binary}")
     if not desktop.is_file():
         raise SystemExit(f"error: desktop entry not found: {desktop}")
 
+    prefix = Path(os.environ.get("PREFIX", "/usr/local"))
+    destdir = Path(os.environ["DESTDIR"]) if os.environ.get("DESTDIR") else None
     bin_dir = prefix / "bin"
     app_dir = prefix / "share" / "applications"
     if destdir is not None:
@@ -93,11 +149,10 @@ def main(arguments: list[str]) -> int:
     if action == "build":
         run_make("build")
     elif action == "run":
-        run_make("build")
-        executable = ROOT / "build" / PROGRAM
-        os.execv(executable, [str(executable)])
+        binary = build()
+        os.execv(str(binary), [str(binary)])
     elif action == "check":
-        run_make("check")
+        check()
     elif action == "install":
         run_make("build")
         install()
